@@ -2,10 +2,14 @@ package com.example.demo.bc;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mockStatic;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -30,6 +34,8 @@ import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
 
 class AesGcmFileCipherTests {
 
@@ -88,6 +94,118 @@ class AesGcmFileCipherTests {
 				assertArrayEquals(data, Files.readAllBytes(output), encryptProvider + " -> " + decryptProvider);
 			}
 		}
+	}
+
+	@ParameterizedTest(name = "decrypt stream: plaintext={0} bytes")
+	@ValueSource(ints = { 0, 1, 15, 16, 17, 8191, 8192, 8193, 20000 })
+	void decryptReturnsOriginalPlaintextForBothProviders(int size) throws Exception {
+		byte[] plaintext = new byte[size];
+		new Random(1234L + size).nextBytes(plaintext);
+		Path input = dir.resolve("plaintext");
+		Path encrypted = dir.resolve("encrypted");
+		Files.write(input, plaintext);
+		for (String encryptProvider : PROVIDERS) {
+			AesGcmFileCipher.process(true, encryptProvider, KEY, input, encrypted);
+			for (String decryptProvider : PROVIDERS) {
+				try (InputStream decrypted = AesGcmFileCipher.decrypt(decryptProvider, KEY, encrypted)) {
+					assertArrayEquals(plaintext, decrypted.readAllBytes(), encryptProvider + " -> " + decryptProvider);
+				}
+			}
+		}
+	}
+
+	@Test
+	void decryptRejectsInvalidInputAndAuthenticationFailures() throws Exception {
+		Path input = dir.resolve("plaintext");
+		Path encrypted = dir.resolve("encrypted");
+		Files.write(input, new byte[32]);
+		AesGcmFileCipher.process(true, "SunJCE", KEY, input, encrypted);
+		byte[] valid = Files.readAllBytes(encrypted);
+		byte[] wrongKey = KEY.clone();
+		wrongKey[0] ^= 1;
+		for (String provider : PROVIDERS) {
+			Files.write(encrypted, new byte[IV.length - 1]);
+			assertThrows(IllegalArgumentException.class, () -> AesGcmFileCipher.decrypt(provider, KEY, encrypted));
+			for (String corruption : new String[] { "iv", "ciphertext", "tag", "truncated", "wrong key" }) {
+				byte[] modified = valid.clone();
+				switch (corruption) {
+					case "iv" -> modified[0] ^= 1;
+					case "ciphertext" -> modified[IV.length] ^= 1;
+					case "tag" -> modified[modified.length - 1] ^= 1;
+					case "truncated" -> modified = Arrays.copyOf(modified, IV.length);
+					case "wrong key" -> { }
+					default -> throw new IllegalStateException(corruption);
+				}
+				Files.write(encrypted, modified);
+				byte[] key = corruption.equals("wrong key") ? wrongKey : KEY;
+				String description = provider + ": " + corruption;
+				if (provider.equals("BC")) {
+					assertThrows(GeneralSecurityException.class,
+							() -> AesGcmFileCipher.decrypt(provider, key, encrypted), description);
+				}
+				else {
+					try (InputStream decrypted = AesGcmFileCipher.decrypt(provider, key, encrypted)) {
+						assertThrows(IOException.class, decrypted::readAllBytes, description);
+					}
+				}
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void bcDecryptDeletesIntermediateFileWhenStreamIsClosed(boolean readFully) throws Exception {
+		Path input = dir.resolve("plaintext");
+		Path encrypted = dir.resolve("encrypted");
+		Path intermediate = dir.resolve("intermediate");
+		byte[] plaintext = new byte[20000];
+		new Random(1234).nextBytes(plaintext);
+		Files.write(input, plaintext);
+		AesGcmFileCipher.process(true, "SunJCE", KEY, input, encrypted);
+
+		try (MockedStatic<Files> files = useIntermediateFile(intermediate)) {
+			try (InputStream decrypted = AesGcmFileCipher.decrypt("BC", KEY, encrypted)) {
+				assertTrue(Files.exists(intermediate));
+				if (readFully) {
+					assertArrayEquals(plaintext, decrypted.readAllBytes());
+				}
+				else {
+					assertEquals(Byte.toUnsignedInt(plaintext[0]), decrypted.read());
+				}
+				assertTrue(Files.exists(intermediate));
+			}
+			assertFalse(Files.exists(intermediate));
+		}
+	}
+
+	@Test
+	void bcDecryptDeletesIntermediateFileWhenAuthenticationFails() throws Exception {
+		Path input = dir.resolve("plaintext");
+		Path encrypted = dir.resolve("encrypted");
+		Path intermediate = dir.resolve("intermediate");
+		byte[] plaintext = new byte[20000];
+		new Random(1234).nextBytes(plaintext);
+		Files.write(input, plaintext);
+		AesGcmFileCipher.process(true, "SunJCE", KEY, input, encrypted);
+		byte[] ciphertext = Files.readAllBytes(encrypted);
+		ciphertext[ciphertext.length - 1] ^= 1;
+		Files.write(encrypted, ciphertext);
+
+		try (MockedStatic<Files> files = useIntermediateFile(intermediate)) {
+			assertThrows(GeneralSecurityException.class, () -> AesGcmFileCipher.decrypt("BC", KEY, encrypted));
+			files.verify(() -> Files.createTempFile("aes-gcm-", ".tmp"));
+			assertFalse(Files.exists(intermediate));
+		}
+	}
+
+	private MockedStatic<Files> useIntermediateFile(Path intermediate) {
+		return mockStatic(Files.class, invocation -> {
+			if (invocation.getMethod().getName().equals("createTempFile")
+					&& Arrays.equals(invocation.getArguments(), new Object[] { "aes-gcm-", ".tmp" })) {
+				return Files.createFile(intermediate);
+			}
+			return invocation.callRealMethod();
+		});
 	}
 
 	@Test
