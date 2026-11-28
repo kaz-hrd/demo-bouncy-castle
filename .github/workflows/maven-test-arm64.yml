@@ -1,0 +1,25 @@
+name: Java CI with Maven (ARM64)
+
+on:
+  push:
+    branches: [ "**" ] # すべてのブランチへのPushで実行（特定ブランチのみなら ["main"] などに変更）
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+          cache: 'maven'
+      - name: Run Maven Test
+        run: mvn -B test
